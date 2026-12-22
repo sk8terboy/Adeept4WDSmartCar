@@ -4,10 +4,13 @@ from pathlib import Path
 import cv2
 from picamera2 import Picamera2
 
+from ar_overlay import AugmentedReality
+
 
 class OpenCVCamera:
-    def __init__(self, width=640, height=480):
+    def __init__(self, width=640, height=360):
         self._detection_scale = 0.75
+        self._augmented_reality = AugmentedReality((width, height))
         cascade_path = (
             Path(__file__).with_name("haarcascade_frontalface_default.xml"),
             Path("/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml"),
@@ -52,12 +55,23 @@ class OpenCVCamera:
             self.close()
             raise
 
+    @property
+    def active_model(self):
+        return self._augmented_reality.active_model
+
+    def available_models(self):
+        return self._augmented_reality.available_models()
+
+    def select_model(self, model_id):
+        return self._augmented_reality.select_model(model_id)
+
     def _capture_frames(self):
         try:
             while not self._stopping.is_set():
                 frame = self._camera.capture_array()
                 frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                frame = self._draw_face_boxes(frame)
+                # frame = self._draw_face_boxes(frame)
+                frame = self._augmented_reality.apply(frame)
                 success, encoded_frame = cv2.imencode(".jpg", frame)
                 if not success:
                     raise RuntimeError("OpenCV n'a pas pu encoder l'image en JPEG.")

@@ -4,6 +4,7 @@
 # Date        : 2026/12/15
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,6 +24,14 @@ class PageHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/video_feed":
             self.serve_video()
+        elif path == "/api/models":
+            self.send_json(
+                200,
+                {
+                    "models": self.camera.available_models(),
+                    "selected": self.camera.active_model,
+                },
+            )
         elif path == "/":
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -31,6 +40,46 @@ class PageHandler(BaseHTTPRequestHandler):
             self.wfile.write(PAGE)
         else:
             self.send_error(404)
+
+    def do_POST(self):
+        if urlsplit(self.path).path != "/api/model":
+            self.send_error(404)
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_json(400, {"error": "En-tête Content-Length invalide."})
+            return
+        if content_length <= 0 or content_length > 1024:
+            self.send_json(400, {"error": "Taille de requête invalide."})
+            return
+
+        try:
+            payload = json.loads(self.rfile.read(content_length))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self.send_json(400, {"error": "Corps JSON invalide."})
+            return
+        model_id = payload.get("model") if isinstance(payload, dict) else None
+        if not isinstance(model_id, str):
+            self.send_json(400, {"error": "Le champ « model » est requis."})
+            return
+
+        try:
+            selected = self.camera.select_model(model_id)
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+            return
+        self.send_json(200, {"selected": selected})
+
+    def send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def serve_video(self):
         frame_id = 0

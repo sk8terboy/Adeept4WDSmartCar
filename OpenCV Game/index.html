@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="fr">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Flux OpenCV du robot</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            padding: 32px 16px;
+            background: #101820;
+            color: #f2f6f8;
+            font-family: Arial, sans-serif;
+        }
+        main { width: min(100%, 960px); margin: 0 auto; }
+        h1 { margin: 0 0 8px; }
+        p { color: #b7c5ce; }
+        .camera-panel {
+            overflow: hidden;
+            border: 1px solid #344752;
+            border-radius: 12px;
+            background: #080d11;
+        }
+        .status { padding: 12px 16px; }
+        .model-picker {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin: 18px 0;
+        }
+        .model-picker label { font-weight: 700; }
+        .model-picker select {
+            min-width: 190px;
+            padding: 9px 12px;
+            border: 1px solid #526672;
+            border-radius: 6px;
+            background: #182630;
+            color: inherit;
+            font-size: 1rem;
+        }
+        #model-status { color: #b7c5ce; }
+        #robot-video {
+            display: block;
+            width: 100%;
+            min-height: 220px;
+            object-fit: contain;
+            background: #080d11;
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>Flux vidéo OpenCV</h1>
+        <p>
+            Caméra du robot Adeept. Présentez le marqueur
+            <code>Augmented-Reality/data/m1.pdf</code> devant la caméra.
+        </p>
+        <div class="model-picker">
+            <label for="model-select">Modèle 3D</label>
+            <select id="model-select" disabled>
+                <option>Chargement des modèles…</option>
+            </select>
+            <span id="model-status" role="status" aria-live="polite"></span>
+        </div>
+        <section class="camera-panel" aria-label="Vidéo du robot">
+            <div class="status" id="video-status" role="status">Connexion à la caméra…</div>
+            <img id="robot-video" src="/video_feed" alt="Flux vidéo OpenCV du robot">
+        </section>
+    </main>
+    <script>
+        const video = document.getElementById("robot-video");
+        const status = document.getElementById("video-status");
+        const modelSelect = document.getElementById("model-select");
+        const modelStatus = document.getElementById("model-status");
+        let selectedModel = "";
+
+        video.addEventListener("load", () => {
+            status.textContent = "Flux vidéo OpenCV en direct";
+        });
+        video.addEventListener("error", () => {
+            status.textContent =
+                "Flux indisponible. Vérifiez la connexion de la caméra du robot.";
+        });
+
+        async function loadModels() {
+            const response = await fetch("/api/models", { cache: "no-store" });
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error || "Impossible de charger les modèles.");
+            }
+
+            modelSelect.replaceChildren(
+                ...data.models.map(({ id, label }) => {
+                    const option = document.createElement("option");
+                    option.value = id;
+                    option.textContent = label;
+                    return option;
+                })
+            );
+            selectedModel = data.selected;
+            modelSelect.value = selectedModel;
+            modelSelect.disabled = false;
+        }
+
+        modelSelect.addEventListener("change", async () => {
+            const requestedModel = modelSelect.value;
+            modelSelect.disabled = true;
+            modelStatus.textContent = "Chargement du modèle…";
+            try {
+                const response = await fetch("/api/model", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ model: requestedModel })
+                });
+                const data = await response.json();
+                if (!response.ok) {
+                    throw new Error(data.error || "Impossible de changer de modèle.");
+                }
+                selectedModel = data.selected;
+                modelStatus.textContent = "Modèle affiché.";
+            } catch (error) {
+                modelSelect.value = selectedModel;
+                modelStatus.textContent = error.message;
+            } finally {
+                modelSelect.disabled = false;
+            }
+        });
+
+        loadModels().catch((error) => {
+            modelStatus.textContent = error.message;
+        });
+    </script>
+</body>
+</html>
