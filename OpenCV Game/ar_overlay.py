@@ -15,8 +15,10 @@ sys.path.insert(0, str(AR_PROJECT))
 MODEL_CONFIGS = {
     "fox": {
         "label": "Renard",
-        "obj_path": AR_DATA / "3d_objects" / "low-poly-fox-by-pixelmannen.obj",
-        "texture_path": AR_DATA / "3d_objects" / "texture.png",
+        "model_path": (
+            AR_DATA / "3d_objects" / "fox" / "low-poly-fox-by-pixelmannen.obj"
+        ),
+        "texture_path": AR_DATA / "3d_objects" / "fox" / "texture.png",
         "scale": 4,
         "translation": (0.0, -72.0, 0.0),
         "side_view": True,
@@ -24,12 +26,32 @@ MODEL_CONFIGS = {
     },
     "armored-truck": {
         "label": "Camion blindé",
-        "obj_path": AR_DATA / "3d_objects" / "armored-truck_simplified.obj",
-        "texture_path": AR_DATA / "3d_objects" / "armored-truck_body_basecolor.jpg",
+        "model_path": (
+            AR_DATA / "3d_objects" / "armored-truck" / "armored-truck_simplified.obj"
+        ),
+        "texture_path": (
+            AR_DATA / "3d_objects" / "armored-truck" / "armored-truck_body_basecolor.jpg"
+        ),
         "scale": 60,
         "translation": (0.0, -3.5, 0.0),
         "side_view": True,
         "yaw_degrees": 45,
+        "texture_mapping": True,
+    },
+    "tata-signa-cargo-truck": {
+        "label": "Camion Tata Signa Cargo",
+        "model_path": (
+            AR_DATA
+            / "3d_objects"
+            / "tata-signa-cargo-truck-low-poly-game-ready-pbr"
+            / "Truck_low_poly.fbx"
+        ),
+        "texture_path": None,
+        "scale": 0.3,
+        "translation": (0.0, 0.0, 0.0),
+        "side_view": True,
+        "yaw_degrees": 45,
+        "texture_mapping": True,
     },
 }
 ACTIVE_MODEL = "fox"
@@ -126,10 +148,12 @@ class AugmentedReality:
     @staticmethod
     def _build_model(model_id):
         model_config = MODEL_CONFIGS[model_id]
+        texture_path = model_config["texture_path"]
         model = three_d_object(
-            str(model_config["obj_path"]),
-            str(model_config["texture_path"]),
+            str(model_config["model_path"]),
+            str(texture_path) if texture_path is not None else None,
         )
+        model.use_texture_mapping = model_config.get("texture_mapping", False)
         original_vertices = np.asarray(model.vertices, dtype=np.float32)
         cos_yaw = math.cos(math.radians(model_config["yaw_degrees"]))
         sin_yaw = math.sin(math.radians(model_config["yaw_degrees"]))
@@ -140,6 +164,12 @@ class AugmentedReality:
             oriented[:, 0] = vertices[:, 0]
             oriented[:, 1] = cos_yaw * vertices[:, 1] - sin_yaw * vertices[:, 2]
             oriented[:, 2] = sin_yaw * vertices[:, 1] + cos_yaw * vertices[:, 2]
+            return oriented
+
+        def rotate_180_around_marker_normal(vertices):
+            oriented = vertices.copy()
+            oriented[:, 0] *= -1
+            oriented[:, 2] *= -1
             return oriented
 
         if model_config["side_view"]:
@@ -161,7 +191,10 @@ class AugmentedReality:
                 ],
                 dtype=np.float32,
             )
-            model.ground_plane = (rotate_yaw(ground_plane) + translation).tolist()
+            model.ground_plane = (
+                rotate_180_around_marker_normal(rotate_yaw(ground_plane))
+                + translation
+            ).tolist()
         else:
             model_vertices = np.column_stack(
                 (
@@ -170,7 +203,10 @@ class AugmentedReality:
                     original_vertices[:, 2],
                 )
             )
-        model.vertices = (rotate_yaw(model_vertices) + translation).tolist()
+        model.vertices = (
+            rotate_180_around_marker_normal(rotate_yaw(model_vertices))
+            + translation
+        ).tolist()
         return model_id, model, model_config["scale"]
 
     @staticmethod

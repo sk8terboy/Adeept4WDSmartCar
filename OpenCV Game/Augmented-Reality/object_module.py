@@ -114,6 +114,82 @@ def _draw_projected_polygon(img, points, color):
         cv2.fillConvexPoly(img, pixels, color)
 
 
+def _rasterize_face_index(rendered_face_ids, face_index, points=None, pixels=None):
+    if pixels is None:
+        clipped_points = _clip_polygon_to_frame(
+            points,
+            rendered_face_ids.shape[1],
+            rendered_face_ids.shape[0],
+        )
+        if len(clipped_points) < 3:
+            return
+        pixels = np.rint(clipped_points).astype(np.int32)
+
+    if abs(cv2.contourArea(pixels)) >= 1:
+        cv2.fillConvexPoly(rendered_face_ids, pixels, int(face_index))
+
+
+def _rasterize_depth_buffer(projected_faces, vertex_depths, face_indices, width, height):
+    depth_buffer = np.full((height, width), np.inf, dtype=np.float64)
+    rendered_face_ids = np.full((height, width), -1, dtype=np.int32)
+
+    for face_index in face_indices:
+        points = projected_faces[face_index]
+        if not np.isfinite(points).all():
+            continue
+        clipped_points = _clip_polygon_to_frame(points, width, height)
+        if len(clipped_points) < 3:
+            continue
+        polygon = np.rint(clipped_points).astype(np.int32)
+        left, top, region_width, region_height = cv2.boundingRect(polygon)
+        if region_width <= 0 or region_height <= 0:
+            continue
+        mask = np.zeros((region_height, region_width), dtype=np.uint8)
+        polygon[:, 0] -= left
+        polygon[:, 1] -= top
+        cv2.fillConvexPoly(mask, polygon, 1)
+        sample_y, sample_x = np.nonzero(mask)
+        if not len(sample_x):
+            continue
+        sample_x = sample_x + left
+        sample_y = sample_y + top
+
+        x0, y0 = points[0]
+        x1, y1 = points[1]
+        x2, y2 = points[2]
+        determinant = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        if abs(determinant) < 1e-8:
+            continue
+        lambda_0 = (
+            (y1 - y2) * sample_x
+            + (x2 - x1) * sample_y
+            + x1 * y2
+            - x2 * y1
+        ) / determinant
+        lambda_1 = (
+            (y2 - y0) * sample_x
+            + (x0 - x2) * sample_y
+            + x2 * y0
+            - x0 * y2
+        ) / determinant
+        reciprocal_depth = (
+            lambda_0 / vertex_depths[face_index, 0]
+            + lambda_1 / vertex_depths[face_index, 1]
+            + (1 - lambda_0 - lambda_1) / vertex_depths[face_index, 2]
+        )
+        valid = np.isfinite(reciprocal_depth) & (reciprocal_depth > 0)
+        sample_x = sample_x[valid]
+        sample_y = sample_y[valid]
+        candidate_depth = 1 / reciprocal_depth[valid]
+        closer = candidate_depth < depth_buffer[sample_y, sample_x]
+        sample_x = sample_x[closer]
+        sample_y = sample_y[closer]
+        depth_buffer[sample_y, sample_x] = candidate_depth[closer]
+        rendered_face_ids[sample_y, sample_x] = face_index
+
+    return rendered_face_ids
+
+
 def augment(img, obj, projection, template, scale = 4):
     h, w = template.shape
     img = np.ascontiguousarray(img, dtype=np.uint8)
@@ -145,6 +221,11 @@ def augment(img, obj, projection, template, scale = 4):
                 (0, 0, 0),
             )
 
+    texture_background = (
+        img.copy()
+        if getattr(obj, "use_texture_mapping", False)
+        else None
+    )
     vertices = np.asarray(obj.vertices, dtype=np.float32) * scale
     points = vertices[:, [2, 0, 1]]
     points[:, 0] += w / 2
@@ -156,6 +237,7 @@ def augment(img, obj, projection, template, scale = 4):
     frame_height, frame_width = img.shape[:2]
     if obj.render_face_vertices is not None:
         face_homogeneous = homogeneous_vertices[obj.render_face_vertices]
+        model_face_count = len(face_homogeneous)
         face_vertex_depths = face_homogeneous[:, :, 2]
         face_depths = face_vertex_depths.mean(axis=1)
         front_faces = np.all(face_vertex_depths >= near_depth, axis=1)
@@ -176,6 +258,17 @@ def augment(img, obj, projection, template, scale = 4):
         projected_faces = safe_projected_vertices[obj.render_face_vertices]
         face_colors = obj.render_face_colors
         all_face_homogeneous = face_homogeneous
+        texture_mapping_enabled = getattr(obj, "use_texture_mapping", False)
+        face_textures = getattr(obj, "render_face_textures", ())
+        face_uvs = getattr(obj, "render_face_uvs", None)
+        unique_textures = []
+        rendered_face_ids = None
+        texture_indices_by_identity = {}
+        if texture_mapping_enabled and face_textures and face_uvs is not None:
+            for texture in face_textures:
+                if texture is not None and id(texture) not in texture_indices_by_identity:
+                    texture_indices_by_identity[id(texture)] = len(unique_textures)
+                    unique_textures.append(texture)
         if getattr(obj, "ground_plane", None) is not None:
             ground_points = np.asarray(obj.ground_plane, dtype=np.float32) * scale
             ground_points = ground_points[:, [2, 0, 1]]
@@ -221,9 +314,12 @@ def augment(img, obj, projection, template, scale = 4):
             face_colors = face_colors + [GROUND_PLANE_COLOR, GROUND_PLANE_COLOR]
 
         x, y = projected_faces[:, :, 0], projected_faces[:, :, 1]
-        area = np.abs(
+        signed_area = (
             np.sum(x * np.roll(y, 1, axis=1) - y * np.roll(x, 1, axis=1), axis=1)
         ) / 2
+        area = np.abs(signed_area)
+        camera_facing_faces = signed_area > 0
+        camera_facing_faces[model_face_count:] = True
         inside_frame = (
             (x.min(axis=1) >= 0)
             & (y.min(axis=1) >= 0)
@@ -232,6 +328,7 @@ def augment(img, obj, projection, template, scale = 4):
         )
         visible_faces = (
             front_faces
+            & camera_facing_faces
             & np.isfinite(projected_faces).all(axis=(1, 2))
             & (area >= 1)
             & (x.max(axis=1) >= 0)
@@ -239,22 +336,110 @@ def augment(img, obj, projection, template, scale = 4):
             & (x.min(axis=1) < frame_width)
             & (y.min(axis=1) < frame_height)
         )
+        face_texture_indices = np.full(model_face_count, -1, dtype=np.int16)
+        if unique_textures:
+            valid_texture_faces = (
+                front_faces[:model_face_count]
+                & (area[:model_face_count] >= 1)
+                & np.isfinite(face_uvs).all(axis=(1, 2))
+            )
+            for texture in unique_textures:
+                material_faces = np.fromiter(
+                    (face_texture is texture for face_texture in face_textures),
+                    dtype=bool,
+                    count=model_face_count,
+                )
+                face_texture_indices[
+                    valid_texture_faces & material_faces
+                ] = texture_indices_by_identity[id(texture)]
+            if np.any(face_texture_indices >= 0):
+                rendered_face_ids = np.full(
+                    (frame_height, frame_width),
+                    -1,
+                    dtype=np.int32,
+                )
         draw_order = np.flatnonzero(visible_faces)
         draw_order = draw_order[
             np.argsort(face_depths[draw_order], kind="stable")[::-1]
         ]
+        inside_indices = draw_order[inside_frame[draw_order]]
+        inside_pixels = np.rint(projected_faces[inside_indices]).astype(np.int32)
+        pixel_coordinates = inside_pixels.astype(np.float64)
+        pixel_x, pixel_y = pixel_coordinates[:, :, 0], pixel_coordinates[:, :, 1]
+        pixel_areas = np.abs(
+            np.sum(
+                pixel_x * np.roll(pixel_y, 1, axis=1)
+                - pixel_y * np.roll(pixel_x, 1, axis=1),
+                axis=1,
+            )
+        ) / 2
+        pixels_by_face = np.zeros(
+            (len(projected_faces), 3, 2),
+            dtype=np.int32,
+        )
+        pixels_by_face[inside_indices] = inside_pixels
+        drawable_inside = np.zeros(len(projected_faces), dtype=bool)
+        drawable_inside[inside_indices] = pixel_areas >= 1
+        if rendered_face_ids is not None:
+            rendered_face_ids = _rasterize_depth_buffer(
+                projected_faces,
+                all_face_homogeneous[:, :, 2],
+                np.flatnonzero(visible_faces),
+                frame_width,
+                frame_height,
+            )
+            covered_pixels = rendered_face_ids >= 0
+            face_color_array = np.asarray(face_colors, dtype=np.uint8)
+            img[covered_pixels] = face_color_array[
+                rendered_face_ids[covered_pixels]
+            ]
+            draw_order = ()
         for face_index in draw_order:
             face_points = projected_faces[face_index]
+            if (
+                rendered_face_ids is not None
+                and face_index < model_face_count
+                and face_texture_indices[face_index] >= 0
+            ):
+                if inside_frame[face_index]:
+                    if drawable_inside[face_index]:
+                        _rasterize_face_index(
+                            rendered_face_ids,
+                            face_index,
+                            pixels=pixels_by_face[face_index],
+                        )
+                else:
+                    _rasterize_face_index(
+                        rendered_face_ids,
+                        face_index,
+                        points=face_points,
+                    )
+                continue
             if inside_frame[face_index]:
-                pixels = np.rint(face_points).astype(np.int32)
-                if cv2.contourArea(pixels) >= 1:
-                    cv2.fillConvexPoly(img, pixels, face_colors[face_index])
+                if drawable_inside[face_index]:
+                    cv2.fillConvexPoly(
+                        img,
+                        pixels_by_face[face_index],
+                        face_colors[face_index],
+                    )
+                    if rendered_face_ids is not None:
+                        _rasterize_face_index(
+                            rendered_face_ids,
+                            face_index,
+                            pixels=pixels_by_face[face_index],
+                        )
             else:
                 _draw_projected_polygon(
                     img,
                     face_points,
                     face_colors[face_index],
                 )
+                if rendered_face_ids is not None:
+                    _rasterize_face_index(
+                        rendered_face_ids,
+                        face_index,
+                        points=face_points,
+                    )
 
         clipped_faces = []
         for face_index in np.flatnonzero(crossing_faces):
@@ -270,14 +455,134 @@ def augment(img, obj, projection, template, scale = 4):
                     float(clipped[:, 2].mean()),
                     clipped_pixels,
                     face_colors[face_index],
+                    face_index,
                 )
             )
-        for _, clipped_pixels, color in sorted(
+        for _, clipped_pixels, color, face_index in sorted(
             clipped_faces,
             key=lambda face: face[0],
             reverse=True,
         ):
+            if rendered_face_ids is not None:
+                continue
             _draw_projected_polygon(img, clipped_pixels, color)
+
+        if rendered_face_ids is not None:
+            winning_texture_ids = np.full(
+                (frame_height, frame_width),
+                -1,
+                dtype=np.int16,
+            )
+            covered_pixels = rendered_face_ids >= 0
+            face_texture_lookup = np.full(
+                len(face_colors),
+                -1,
+                dtype=np.int16,
+            )
+            face_texture_lookup[:model_face_count] = face_texture_indices
+            winning_texture_ids[covered_pixels] = face_texture_lookup[
+                rendered_face_ids[covered_pixels]
+            ]
+            mapped_pixels = cv2.findNonZero(
+                (winning_texture_ids >= 0).astype(np.uint8)
+            )
+            if mapped_pixels is not None:
+                roi_x, roi_y, roi_width, roi_height = cv2.boundingRect(
+                    mapped_pixels
+                )
+                texture_ids_region = winning_texture_ids[
+                    roi_y : roi_y + roi_height,
+                    roi_x : roi_x + roi_width,
+                ]
+                sample_y, sample_x = np.nonzero(texture_ids_region >= 0)
+                sample_face_indices = rendered_face_ids[
+                    sample_y + roi_y,
+                    sample_x + roi_x,
+                ]
+                points = projected_faces[sample_face_indices]
+                x0, y0 = points[:, 0, 0], points[:, 0, 1]
+                x1, y1 = points[:, 1, 0], points[:, 1, 1]
+                x2, y2 = points[:, 2, 0], points[:, 2, 1]
+                sample_screen_x = sample_x + roi_x
+                sample_screen_y = sample_y + roi_y
+                determinant = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+                lambda_0 = (
+                    (y1 - y2) * sample_screen_x
+                    + (x2 - x1) * sample_screen_y
+                    + x1 * y2
+                    - x2 * y1
+                ) / determinant
+                lambda_1 = (
+                    (y2 - y0) * sample_screen_x
+                    + (x0 - x2) * sample_screen_y
+                    + x2 * y0
+                    - x0 * y2
+                ) / determinant
+                barycentric = np.column_stack(
+                    (lambda_0, lambda_1, 1 - lambda_0 - lambda_1)
+                )
+                perspective_weights = (
+                    barycentric / face_vertex_depths[sample_face_indices]
+                )
+                reciprocal_depth = perspective_weights.sum(axis=1)
+                uv = np.sum(
+                    perspective_weights[:, :, np.newaxis]
+                    * face_uvs[sample_face_indices],
+                    axis=1,
+                ) / reciprocal_depth[:, np.newaxis]
+                texture_map_x = np.zeros(
+                    (roi_height, roi_width),
+                    dtype=np.float32,
+                )
+                texture_map_y = np.zeros(
+                    (roi_height, roi_width),
+                    dtype=np.float32,
+                )
+                pixel_texture_ids = texture_ids_region[sample_y, sample_x]
+                for texture_index, texture in enumerate(unique_textures):
+                    selected = pixel_texture_ids == texture_index
+                    if not np.any(selected):
+                        continue
+                    texture_height, texture_width = texture.shape[:2]
+                    texture_map_x[sample_y[selected], sample_x[selected]] = (
+                        np.clip(
+                            uv[selected, 0] * (texture_width - 1),
+                            0,
+                            texture_width - 1,
+                        )
+                    )
+                    texture_map_y[sample_y[selected], sample_x[selected]] = (
+                        np.clip(
+                            (1 - uv[selected, 1]) * (texture_height - 1),
+                            0,
+                            texture_height - 1,
+                        )
+                    )
+                    texture_mask = texture_ids_region == texture_index
+                    texture_region = cv2.remap(
+                        texture,
+                        texture_map_x,
+                        texture_map_y,
+                        cv2.INTER_LINEAR,
+                    )
+                    image_region = img[
+                        roi_y : roi_y + roi_height,
+                        roi_x : roi_x + roi_width,
+                    ]
+                    if texture_region.ndim == 3 and texture_region.shape[2] == 4:
+                        source_pixels = texture_region[texture_mask]
+                        background_region = texture_background[
+                            roi_y : roi_y + roi_height,
+                            roi_x : roi_x + roi_width,
+                        ]
+                        target_pixels = background_region[texture_mask]
+                        alpha = source_pixels[:, 3:4].astype(np.float32) / 255
+                        image_region[texture_mask] = np.rint(
+                            source_pixels[:, :3] * alpha
+                            + target_pixels * (1 - alpha)
+                        ).astype(np.uint8)
+                    else:
+                        image_region[texture_mask] = texture_region[texture_mask]
     else:
         face_depths = [
             homogeneous_vertices[face_vertices, 2].mean()
@@ -310,6 +615,12 @@ class three_d_object:
         self.faces = []
         self.texcoords = []
         self.materials = {}
+        self.render_face_textures = []
+        self.render_face_uvs = None
+
+        if obj_path.suffix.lower() == ".fbx":
+            self._load_fbx(obj_path)
+            return
 
         with obj_path.open("r", encoding="utf-8", errors="replace") as obj_file:
             obj_lines = obj_file.readlines()
@@ -349,25 +660,50 @@ class three_d_object:
                     [face_vertices, face_texcoords, active_material]
                 )
 
+        face_textures = []
+        face_uv_coordinates = []
         for face in self.faces:
             material = self.materials.get(face[2])
             if material is not None:
                 color = material["color"]
+                texture = material["texture"]
                 if material["texture"] is not None and all(face[1]):
                     color = self.decide_face_color(
                         face[1],
                         material["texture"],
                         self.texcoords,
                     )
-            elif self.texture is not None and all(face[1]):
-                color = self.decide_face_color(
-                    face[1],
-                    self.texture,
-                    self.texcoords,
-                )
+            elif self.texture is not None:
+                texture = self.texture
+                if all(face[1]):
+                    color = self.decide_face_color(
+                        face[1],
+                        self.texture,
+                        self.texcoords,
+                    )
+                else:
+                    color = self.DEFAULT_COLOR
             else:
                 color = self.DEFAULT_COLOR
+                texture = None
+
+            uv_coordinates = np.full(
+                (len(face[0]), 2),
+                np.nan,
+                dtype=np.float32,
+            )
+            if texture is not None and all(face[1]):
+                coordinate_indices = [
+                    index - 1 if index > 0 else len(self.texcoords) + index
+                    for index in face[1]
+                ]
+                uv_coordinates = np.asarray(
+                    [self.texcoords[index] for index in coordinate_indices],
+                    dtype=np.float32,
+                )
             face[2] = color
+            face_textures.append(texture)
+            face_uv_coordinates.append(uv_coordinates)
 
         self.render_faces = [
             (np.asarray(face[0], dtype=np.int32) - 1, face[2])
@@ -380,9 +716,150 @@ class three_d_object:
             self.render_face_colors = [
                 color for _, color in self.render_faces
             ]
+            self.render_face_textures = face_textures
+            self.render_face_uvs = np.stack(face_uv_coordinates)
         else:
             self.render_face_vertices = None
             self.render_face_colors = []
+            self.render_face_textures = []
+            self.render_face_uvs = None
+
+    def _load_fbx(self, fbx_path):
+        try:
+            import assimp_py
+        except ImportError as error:
+            raise ImportError(
+                "FBX support requires Python 3.9+ and assimp-py; "
+                "install the AR requirements in this interpreter."
+            ) from error
+
+        scene = assimp_py.import_file(
+            str(fbx_path),
+            assimp_py.Process_Triangulate
+            | assimp_py.Process_PreTransformVertices,
+        )
+        texture_cache = {}
+        face_vertices = []
+        face_colors = []
+        face_textures = []
+        face_uvs = []
+
+        def load_diffuse_texture(texture_reference):
+            if not texture_reference:
+                return self.texture
+            if isinstance(texture_reference, (list, tuple)):
+                if not texture_reference:
+                    return self.texture
+                texture_reference = texture_reference[0]
+
+            texture_name = str(texture_reference)
+            if texture_name.startswith("*"):
+                print(
+                    f"Embedded FBX texture is not exposed by assimp-py: "
+                    f"{texture_name}"
+                )
+                return self.texture
+
+            texture_path = Path(texture_name.replace("\\", "/"))
+            candidates = []
+            if texture_path.is_absolute():
+                candidates.append(texture_path)
+            else:
+                candidates.append(fbx_path.parent / texture_path)
+            candidates.append(fbx_path.parent / texture_path.name)
+
+            for candidate in candidates:
+                if not candidate.is_file():
+                    continue
+                cache_key = str(candidate.resolve())
+                if cache_key in texture_cache:
+                    return texture_cache[cache_key]
+                texture = cv2.imread(str(candidate), cv2.IMREAD_UNCHANGED)
+                if texture is None:
+                    continue
+                if (
+                    candidate.name == "ChatGPT Image Jul 27, 2026, 11_07_38 AM (2).png"
+                    and texture.ndim == 3
+                    and texture.shape[2] == 4
+                ):
+                    solid_alpha = (texture[:, :, 3] >= 128).astype(np.uint8)
+                    supported_alpha = cv2.dilate(
+                        solid_alpha,
+                        np.ones((3, 3), dtype=np.uint8),
+                    ) > 0
+                    texture[~supported_alpha, 3] = 0
+                if texture.ndim == 2:
+                    texture = cv2.cvtColor(texture, cv2.COLOR_GRAY2BGR)
+                texture_cache[cache_key] = texture
+                return texture
+
+            print(f"FBX diffuse texture not found: {texture_name}")
+            return self.texture
+
+        for mesh in scene.meshes:
+            mesh_vertices = np.frombuffer(
+                mesh.vertices,
+                dtype=np.float32,
+            ).reshape(-1, 3)
+            vertex_offset = len(self.vertices)
+            self.vertices.extend(mesh_vertices.tolist())
+
+            material = scene.materials[mesh.material_index]
+            diffuse_color = material.get("COLOR_DIFFUSE")
+            if diffuse_color is not None and len(diffuse_color) >= 3:
+                color = tuple(
+                    round(max(0.0, min(float(channel), 1.0)) * 255)
+                    for channel in reversed(diffuse_color[:3])
+                )
+            else:
+                color = self.DEFAULT_COLOR
+            diffuse_textures = material.get("TEXTURES", {}).get(
+                assimp_py.TextureType_DIFFUSE
+            )
+            texture = load_diffuse_texture(diffuse_textures)
+            self.materials[mesh.material_index] = {
+                "color": color,
+                "texture": texture,
+            }
+
+            if (
+                mesh.texcoords
+                and mesh.num_uv_components
+                and mesh.num_uv_components[0] >= 2
+            ):
+                uv_components = mesh.num_uv_components[0]
+                mesh_uvs = np.frombuffer(
+                    mesh.texcoords[0],
+                    dtype=np.float32,
+                ).reshape(-1, uv_components)[:, :2]
+            else:
+                mesh_uvs = None
+
+            mesh_indices = np.frombuffer(mesh.indices, dtype=np.uint32)
+            if mesh_indices.size % 3:
+                raise ValueError(
+                    f"Assimp returned non-triangulated faces for {fbx_path}"
+                )
+            triangles = mesh_indices.reshape(-1, 3)
+            for triangle in triangles:
+                face_vertices.append(triangle.astype(np.int32) + vertex_offset)
+                face_colors.append(color)
+                face_textures.append(texture)
+                if mesh_uvs is not None:
+                    face_uvs.append(mesh_uvs[triangle].copy())
+                else:
+                    face_uvs.append(
+                        np.full((3, 2), np.nan, dtype=np.float32)
+                    )
+
+        if not face_vertices:
+            raise ValueError(f"FBX contains no renderable triangles: {fbx_path}")
+
+        self.render_face_vertices = np.stack(face_vertices)
+        self.render_face_colors = face_colors
+        self.render_face_textures = face_textures
+        self.render_face_uvs = np.stack(face_uvs)
+        self.render_faces = list(zip(self.render_face_vertices, face_colors))
 
     def _load_material_library(self, library_path):
         if not library_path.is_file():

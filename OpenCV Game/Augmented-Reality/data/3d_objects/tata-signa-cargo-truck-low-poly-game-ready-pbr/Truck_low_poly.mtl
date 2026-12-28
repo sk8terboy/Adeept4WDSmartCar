@@ -1,0 +1,26 @@
+# Innerscene 3D Viewer export
+newmtl mat-default
+Kd 0.80 0.80 0.82
+map_Kd truck_cabin_BaseColor.png
+Ka 0.00 0.00 0.00
+Ks 0.10 0.10 0.10
+d 1.000
+illum 2
+
+newmtl container01textred
+Kd 1.000 1.000 1.000
+map_Kd Container_red.png
+Ka 0.00 0.00 0.00
+Ks 0.10 0.10 0.10
+Ns 128.0
+d 1.000
+illum 2
+
+newmtl pasted__tyer
+Kd 1.000 1.000 1.000
+map_Kd tyer_Base_color.png
+Ka 0.00 0.00 0.00
+Ks 0.10 0.10 0.10
+Ns 128.0
+d 1.000
+illum 2
